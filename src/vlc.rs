@@ -88,7 +88,6 @@ impl BackendVlc {
 
 	fn do_vlc_cmds(&mut self, cmds: Vec<String>) -> io::Result<()> {
 		for cmd in cmds {
-			println!("to vlc: {}", cmd);
 			self.conn.write(format!("{}\n", cmd).as_bytes())?;
 			self.wait_till_ready()?;
 		}
