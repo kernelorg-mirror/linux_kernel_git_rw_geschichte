@@ -8,7 +8,6 @@ mod linux_inputdev;
 mod player;
 mod playerbackend;
 mod playprogram;
-mod poll;
 mod vlc;
 
 use crate::player::Player;
