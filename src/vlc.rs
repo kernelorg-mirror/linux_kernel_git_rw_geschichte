@@ -6,16 +6,20 @@
 use std::io;
 use std::io::Read;
 use std::io::Write;
-use std::net::TcpStream;
+use std::net::SocketAddr;
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 
+use mio::event::Event;
+use mio::net::TcpStream;
+use mio::{Events, Interest, Poll, Token};
+
 use crate::config::PlayerConfig;
 use crate::playerbackend::PlayerBackend;
-use crate::poll;
 
 pub struct BackendVlc {
-	conn: std::net::TcpStream,
+	conn: TcpStream,
+	mio_poll: Poll,
 	volume: u32,
 	volume_step: u32,
 }
@@ -40,12 +44,16 @@ impl BackendVlc {
 	}
 
 	fn init(dst: &str) -> io::Result<BackendVlc> {
-		let conn = TcpStream::connect(dst)?;
+		let addr: SocketAddr = dst.parse().unwrap();
+		let mut conn = TcpStream::connect(addr)?;
+		let mut poll = Poll::new()?;
 
-		conn.set_nonblocking(true)?;
+		poll.registry()
+			.register(&mut conn, Token(0), Interest::READABLE)?;
 
 		let mut vlc = BackendVlc {
 			conn: conn,
+			mio_poll: poll,
 			volume: 256,
 			volume_step: 5,
 		};
@@ -57,29 +65,58 @@ impl BackendVlc {
 		Ok(vlc)
 	}
 
+	fn proc_vlc_input(
+		&mut self,
+		event: &Event,
+		buf: &mut Vec<u8>,
+		nread: &mut usize,
+	) -> io::Result<bool> {
+		if event.is_error() {
+			return Err(io::Error::new(
+				io::ErrorKind::Other,
+				"Connection to VLC gone",
+			));
+		} else if event.is_readable() {
+			loop {
+				match self.conn.read(&mut buf[*nread..]) {
+					Ok(n) => {
+						*nread += n;
+						if buf.len() <= *nread {
+							buf.resize(buf.len() * 2, 0);
+						}
+					}
+					Ok(0) => break,
+					Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => break,
+					Err(ref err) if err.kind() == io::ErrorKind::Interrupted => continue,
+					Err(err) => return Err(err),
+				}
+			}
+			let resp = String::from_utf8_lossy(&buf[..*nread]);
+			if resp.ends_with("> ") {
+				return Ok(true);
+			}
+		}
+
+		Ok(false)
+	}
+
 	fn wait_till_ready(&mut self) -> io::Result<()> {
-		let mut rbuf = vec![0; 128];
-		let mut total = Vec::new();
+		let mut total = vec![0; 128];
+		let mut nread = 0;
+		let mut events = Events::with_capacity(5);
 
 		loop {
-			let revents = poll::single_poll(self.conn.as_raw_fd(), libc::POLLIN | libc::POLLPRI)?;
-			if revents == 0 {
-				continue;
-			} else if revents as u32 & (libc::POLLERR as u32 | libc::POLLHUP as u32) != 0 {
-				return Err(io::Error::new(
-					io::ErrorKind::Other,
-					"Connection to VLC gone",
-				));
-			}
+			self.mio_poll.poll(&mut events, None)?;
 
-			let got = self.conn.read(&mut rbuf)?;
-
-			total = [&total, &rbuf[0..got]].concat();
-
-			let resp = String::from_utf8_lossy(&total);
-
-			if resp.ends_with("> ") {
-				break;
+			for event in events.iter() {
+				match event.token() {
+					Token(0) => {
+						if self.proc_vlc_input(&event, &mut total, &mut nread)? == true {
+							return Ok(());
+						}
+					}
+					_ => {}
+				}
 			}
 		}
 
